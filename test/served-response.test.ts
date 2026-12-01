@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   observeServedResponses,
   parseCostUsd,
+  readServedBy,
+  servedByStatuses,
 } from "../src/served-response.js";
 
 const CHAT_URL = "https://api.otari.ai/api/v1/chat/completions";
@@ -41,6 +43,102 @@ function fetchWith(
   );
 }
 
+describe("readServedBy", () => {
+  it("reads the instance, model, fallback and attempt count", () => {
+    expect(readServedBy(new Headers(servedHeaders()))).toEqual({
+      provider: "openai",
+      model: "gpt-5-mini",
+      fallback: false,
+      attempts: 1,
+    });
+  });
+
+  it("reports a fallback and names the model that actually served it", () => {
+    expect(
+      readServedBy(
+        new Headers(
+          servedHeaders({
+            "otari-provider": "azure-eu",
+            "otari-model": "claude-haiku-4-5",
+            "otari-fallback": "true",
+            "otari-attempt-count": "3",
+          }),
+        ),
+      ),
+    ).toEqual({
+      provider: "azure-eu",
+      model: "claude-haiku-4-5",
+      fallback: true,
+      attempts: 3,
+    });
+  });
+
+  it("leaves out an absent model and an invalid attempt count", () => {
+    const headers = servedHeaders({
+      "otari-attempt-count": "many",
+    });
+    delete headers["otari-model"];
+    expect(readServedBy(new Headers(headers))).toEqual({
+      provider: "openai",
+      fallback: false,
+    });
+  });
+
+  it("returns undefined when the gateway sent no served-by header", () => {
+    expect(
+      readServedBy(new Headers({ "content-type": "application/json" })),
+    ).toBe(undefined);
+    expect(readServedBy(new Headers({ "otari-provider": "  " }))).toBe(
+      undefined,
+    );
+  });
+});
+
+describe("servedByStatuses", () => {
+  it("returns each component in its own field, without a prefix", () => {
+    expect(
+      servedByStatuses({
+        provider: "deepinfra",
+        model: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        fallback: false,
+        attempts: 1,
+      }),
+    ).toEqual({
+      "pi-otari-provider": "deepinfra",
+      "pi-otari-model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "pi-otari-fallback": undefined,
+      "pi-otari-attempts": undefined,
+      "pi-otari-route": "deepinfra",
+    });
+  });
+
+  it("clears fields Otari did not report", () => {
+    expect(servedByStatuses({ provider: "azure-eu", fallback: false })).toEqual(
+      {
+        "pi-otari-provider": "azure-eu",
+        "pi-otari-model": undefined,
+        "pi-otari-fallback": undefined,
+        "pi-otari-attempts": undefined,
+        "pi-otari-route": "azure-eu",
+      },
+    );
+  });
+
+  it("reports a fallback and the attempt count only when they matter", () => {
+    expect(
+      servedByStatuses({
+        provider: "azure-eu",
+        model: "claude-haiku-4-5",
+        fallback: true,
+        attempts: 3,
+      }),
+    ).toMatchObject({
+      "pi-otari-fallback": "true",
+      "pi-otari-attempts": "3",
+    });
+  });
+});
+
 describe("parseCostUsd", () => {
   it("reads Otari's six-decimal USD string", () => {
     expect(parseCostUsd({ cost_usd: "0.012400" })).toBe(0.0124);
@@ -55,6 +153,24 @@ describe("parseCostUsd", () => {
 });
 
 describe("observeServedResponses", () => {
+  it("reports the served-by headers without changing the response", async () => {
+    const onServedBy = vi.fn();
+    const inner = fetchWith(sse());
+    const response = await observeServedResponses(inner, { onServedBy })(
+      CHAT_URL,
+      { method: "POST" },
+    );
+    expect(onServedBy).toHaveBeenCalledWith({
+      provider: "openai",
+      model: "gpt-5-mini",
+      fallback: false,
+      attempts: 1,
+    });
+    expect(await response.text()).toBe(sse());
+    expect(response.status).toBe(200);
+    expect(response.headers.get("otari-provider")).toBe("openai");
+  });
+
   it("reads the settled cost from the terminal SSE usage chunk and keeps every byte", async () => {
     const onCost = vi.fn();
     const body = sse();
@@ -120,8 +236,9 @@ describe("observeServedResponses", () => {
   });
 
   it("stays quiet for other paths, failed responses and unpriced usage", async () => {
+    const onServedBy = vi.fn();
     const onCost = vi.fn();
-    const observer = { onCost };
+    const observer = { onServedBy, onCost };
 
     const models = await observeServedResponses(
       fetchWith(sse()),
@@ -133,8 +250,10 @@ describe("observeServedResponses", () => {
       observer,
     )(CHAT_URL, { method: "POST" });
     await failed.text();
+    expect(onServedBy).not.toHaveBeenCalled();
     expect(onCost).not.toHaveBeenCalled();
 
+    // A priced response with no settled cost still names what served it.
     const unpriced = await observeServedResponses(
       fetchWith(
         'data: {"choices":[],"usage":{"prompt_tokens":1}}\n\ndata: [DONE]\n\n',
@@ -142,6 +261,7 @@ describe("observeServedResponses", () => {
       observer,
     )(CHAT_URL, { method: "POST" });
     await unpriced.text();
+    expect(onServedBy).toHaveBeenCalledTimes(1);
     expect(onCost).not.toHaveBeenCalled();
   });
 
@@ -201,6 +321,9 @@ describe("observeServedResponses", () => {
   it("does not fail the request when a callback throws", async () => {
     const body = sse();
     const response = await observeServedResponses(fetchWith(body), {
+      onServedBy: () => {
+        throw new Error("UI failed");
+      },
       onCost: () => {
         throw new Error("cost callback failed");
       },
